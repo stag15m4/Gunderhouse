@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { NextResponse } from "next/server";
-import { LogSource } from "@prisma/client";
+import { LogSource, Prisma } from "@prisma/client";
 import { z } from "zod";
 import { checkAlfredToken, isoDate } from "@/lib/alfred";
 import { prisma } from "@/lib/prisma";
@@ -36,10 +36,11 @@ const proposeSchema = z.object({
   costUsd: z.number().nonnegative().optional(),
 });
 
-const confirmSchema = z.object({ confirmationToken: z.string().min(1) });
+const confirmSchema = z.object({ confirmationToken: z.string().min(1) }).strict();
 
 type ProposedCompletion = z.infer<typeof proposeSchema> & {
   completedOn: string;
+  taskVersion: string;
 };
 
 function today(): string {
@@ -68,6 +69,7 @@ export async function POST(request: Request) {
   }
 
   // ---- step 1: a proposal --------------------------------------------------
+  if (body && typeof body === "object" && "confirmationToken" in body) return NextResponse.json({ error: "invalid_confirmation", message: "Send only confirmationToken." }, { status: 400 });
   const proposal = proposeSchema.safeParse(body);
   if (!proposal.success) {
     return NextResponse.json(
@@ -91,7 +93,7 @@ export async function POST(request: Request) {
   }
 
   const completedOn = proposal.data.completedOn ?? today();
-  const payload: ProposedCompletion = { ...proposal.data, completedOn };
+  const payload: ProposedCompletion = { ...proposal.data, completedOn, taskVersion: task.updatedAt.toISOString() };
 
   const scope = task.appliance ? ` (${task.appliance.name})` : "";
   const when = completedOn === today() ? "today" : `on ${completedOn}`;
@@ -117,6 +119,8 @@ export async function POST(request: Request) {
   return NextResponse.json({
     status: "confirmation_required",
     summary,
+    message: summary,
+    expiresInSeconds: 300,
     confirmationToken: confirmation.token,
     expiresAt: confirmation.expiresAt.toISOString(),
     instructions:
@@ -134,7 +138,8 @@ export async function POST(request: Request) {
 }
 
 async function applyConfirmation(token: string): Promise<NextResponse> {
-  const confirmation = await prisma.alfredConfirmation.findUnique({
+  try { return await prisma.$transaction(async tx => {
+  const confirmation = await tx.alfredConfirmation.findUnique({
     where: { token },
   });
 
@@ -158,7 +163,7 @@ async function applyConfirmation(token: string): Promise<NextResponse> {
   }
 
   const payload = confirmation.payload as ProposedCompletion;
-  const task = await prisma.maintenanceTask.findUnique({
+  const task = await tx.maintenanceTask.findUnique({
     where: { id: payload.taskId },
   });
   if (!task) {
@@ -168,11 +173,12 @@ async function applyConfirmation(token: string): Promise<NextResponse> {
     );
   }
 
-  // Burn the token first: a crash mid-write must not leave it replayable.
-  await prisma.alfredConfirmation.update({
-    where: { id: confirmation.id },
+  if (payload.taskVersion !== task.updatedAt.toISOString()) return NextResponse.json({ error: "stale_task", message: "The task changed. Propose again." }, { status: 409 });
+  const claim = await tx.alfredConfirmation.updateMany({
+    where: { id: confirmation.id, usedAt: null, expiresAt: { gt: new Date() } },
     data: { usedAt: new Date() },
   });
+  if (claim.count !== 1) return NextResponse.json({ error: "confirmation_unavailable", message: "Confirmation expired or was already used." }, { status: 409 });
 
   const { entryId, task: updated } = await completeTask(task, {
     completedOn: parseDate(payload.completedOn),
@@ -181,11 +187,12 @@ async function applyConfirmation(token: string): Promise<NextResponse> {
     costCents:
       payload.costUsd === undefined ? null : Math.round(payload.costUsd * 100),
     loggedVia: LogSource.ALFRED,
-  });
+  }, tx);
 
   return NextResponse.json({
     status: "completed",
     summary: confirmation.summary,
+    message: confirmation.summary,
     maintenanceEntryId: entryId,
     task: {
       id: updated.id,
@@ -194,4 +201,9 @@ async function applyConfirmation(token: string): Promise<NextResponse> {
       nextDueOn: isoDate(updated.nextDueOn),
     },
   });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }); }
+  catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034") return NextResponse.json({ error: "write_conflict", message: "The task changed concurrently. Check and propose again." }, { status: 409 });
+    return NextResponse.json({ error: "write_failed", message: "Unable to complete the task." }, { status: 500 });
+  }
 }
