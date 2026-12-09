@@ -23,6 +23,7 @@ export type CompletionInput = {
 export async function completeTask(
   task: MaintenanceTask,
   input: CompletionInput,
+  tx?: Prisma.TransactionClient,
 ): Promise<{ entryId: string; task: MaintenanceTask }> {
   const nextDueOn = addInterval(
     input.completedOn,
@@ -30,8 +31,8 @@ export async function completeTask(
     task.intervalUnit,
   );
 
-  const [entry, updated] = await prisma.$transaction([
-    prisma.maintenanceEntry.create({
+  if (!tx) return prisma.$transaction(db => completeTask(task, input, db));
+  const entry = await tx.maintenanceEntry.create({
       data: {
         homeId: task.homeId,
         applianceId: task.applianceId,
@@ -44,12 +45,11 @@ export async function completeTask(
         createdById: input.createdById ?? null,
         loggedVia: input.loggedVia ?? LogSource.APP,
       },
-    }),
-    prisma.maintenanceTask.update({
+    });
+  const updated = await tx.maintenanceTask.update({
       where: { id: task.id },
       data: { lastCompletedOn: input.completedOn, nextDueOn },
-    }),
-  ]);
+    });
 
   return { entryId: entry.id, task: updated };
 }
